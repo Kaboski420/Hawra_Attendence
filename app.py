@@ -114,9 +114,10 @@ def ensure_attendance_schema(df: pd.DataFrame) -> pd.DataFrame:
     return df[expected_cols].copy()
 
 
-# Allowed attendance windows in local time (24h). Example: 13:00-13:10
+# Allowed attendance windows in local time (24h). Two sessions: morning and afternoon
 ATTENDANCE_WINDOWS: List[Tuple[dt_time, dt_time]] = [
-    (dt_time(13, 0), dt_time(19, 10)),
+    (dt_time(8, 0), dt_time(8, 10)),   # Morning session: 8:00-8:10
+    (dt_time(13, 0), dt_time(14, 10)), # Afternoon session: 13:00-13:10
 ]
 
 
@@ -305,7 +306,11 @@ def refresh_attendance():
 def update_monthly_sheet() -> None:
     """Recompute monthly_attendance.xlsx from registrations and attendance logs.
 
-    Columns: Name, Saudi National ID/ ID number, 1..N, total_absent, note
+    Columns follow the requested template.
+    Manual columns (no app logic) are preserved across recomputes:
+      company name, NAME A, DAT and Birth, phone, Start Date, Bank, IBAN Num, E-mail
+    Then IDENT columns used by the app: NAME, Saudi National ID
+    Then per-day columns, total_absent, note
     Day values: 0 present, 1 absent, M medical.
     Absent (1) is assigned for past days with no present/medical record.
     Future days remain blank.
@@ -316,6 +321,26 @@ def update_monthly_sheet() -> None:
         logs = load_or_init_excel(ATTEND_PATH, ["name", "student_id", "timestamp", "status", "note", "latitude", "longitude", "accuracy_m"])  # seed
         logs = ensure_attendance_schema(logs)
 
+        # Define manual columns expected in the monthly sheet (kept for human editing)
+        manual_cols = [
+            "company name",
+            "NAME A",
+            "DAT and Birth",
+            "phone",
+            "Start Date",
+            "Bank",
+            "IBAN Num",
+            "E-mail",
+        ]
+
+        # Try to load existing monthly to preserve any manual values users have entered
+        existing_monthly: Optional[pd.DataFrame] = None
+        if os.path.exists(MONTHLY_PATH):
+            try:
+                existing_monthly = pd.read_excel(MONTHLY_PATH)
+            except Exception:
+                existing_monthly = None
+
         if regs.empty:
             # Create empty monthly with header for current month using date columns MM.DD
             now = datetime.now()
@@ -325,7 +350,7 @@ def update_monthly_sheet() -> None:
                 next_month = datetime(now.year, now.month + 1, 1)
             days = (next_month - datetime(now.year, now.month, 1)).days
             date_cols = [f"{now.month:02d}.{d:02d}" for d in range(1, days + 1)]
-            cols = ["Name", "Saudi National ID/ ID number"] + date_cols + ["total_absent", "note"]
+            cols = manual_cols + ["NAME", "Saudi National ID"] + date_cols + ["total_absent", "note"]
             pd.DataFrame(columns=cols).to_excel(MONTHLY_PATH, index=False)
             return
 
@@ -341,7 +366,7 @@ def update_monthly_sheet() -> None:
 
         # Prepare result df with date columns MM.DD
         day_cols = [f"{month:02d}.{d:02d}" for d in range(1, days_in_month + 1)]
-        out_cols = ["Name", "Saudi National ID/ ID number"] + day_cols + ["total_absent", "note"]
+        out_cols = manual_cols + ["NAME", "Saudi National ID"] + day_cols + ["total_absent", "note"]
         rows = []
 
         # Preprocess logs: by date and student
@@ -354,10 +379,28 @@ def update_monthly_sheet() -> None:
         logs["_dt"] = logs["timestamp"].map(date_key)
         logs = logs.dropna(subset=["_dt"])  # keep valid dates
 
+        # Build an index from existing monthly by ID to preserve manual fields
+        prev_by_id = None
+        if existing_monthly is not None and "Saudi National ID" in existing_monthly.columns:
+            try:
+                prev_by_id = existing_monthly.set_index(existing_monthly["Saudi National ID"].astype(str).str.strip())
+            except Exception:
+                prev_by_id = None
+
         for _, r in regs.iterrows():
             name = str(r["name"]).strip()
             sid = str(r["student_id"]).strip()
-            row = {"Name": name, "Saudi National ID/ ID number": sid, "total_absent": 0, "note": ""}
+            row = {"NAME": name, "Saudi National ID": sid, "total_absent": 0, "note": ""}
+
+            # Carry over any existing manual column values for this student id
+            if prev_by_id is not None and sid in prev_by_id.index:
+                prev_row = prev_by_id.loc[sid]
+                for mc in manual_cols:
+                    if mc in prev_row.index:
+                        row[mc] = prev_row[mc]
+            else:
+                for mc in manual_cols:
+                    row[mc] = ""
 
             notes_accum: list[str] = []
             for d in range(1, days_in_month + 1):
@@ -404,22 +447,35 @@ def build_ui() -> gr.Blocks:
     logo_png = os.path.join(DATA_DIR, "tti_logo.png")
     logo_path = render_pdf_logo_to_png(logo_pdf, logo_png)
 
-    with gr.Blocks(title="Technical Training Institute - Registration & Attendance") as demo:
-        # Big title at the very top
+    with gr.Blocks(title="Technical Training Institute - Registration & Attendance", theme=gr.themes.Soft(primary_hue="indigo", neutral_hue="slate")) as demo:
+        # Compact styles and right-aligned instruction card next to the logo
         gr.HTML("""
-        <div style="text-align:center;margin: 8px 0 4px 0;">
-            <h1 style="margin:0;font-size:32px;">Technical Training Institute</h1>
-        </div>
+        <style>
+          .tti-compact-card {background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px 16px;}
+          .tti-compact-card .tti-title {margin:0 0 8px 0;font-size:32px;font-weight:900;color:#111827;letter-spacing:0.3px}
+          .tti-compact-card .tti-subtitle {margin:0 0 12px 0;font-size:18px;font-weight:800;color:#374151}
+          .tti-compact-card ul {margin:0 0 0 20px;padding:0}
+          .tti-compact-card li {padding:3px 0;font-size:14px;color:#4b5563}
+        </style>
         """)
         with gr.Row():
             with gr.Column(scale=1):
                 if logo_path and os.path.exists(logo_path):
-                    gr.Image(logo_path, label="", show_label=False, show_download_button=False, height=300)
+                    gr.Image(logo_path, label="", show_label=False, show_download_button=False, height=340)
                 else:
                     gr.Markdown("**TECHNICAL TRAINING INSTITUTE**")
             with gr.Column(scale=3):
-                gr.Markdown("### Student Registration and Attendance")
-                gr.Markdown("- Register once with your Name and ID.\n- During the allowed time window, submit attendance by entering your Name or ID. GPS is captured automatically if permitted.")
+                gr.HTML("""
+                <div class="tti-compact-card">
+                  <div class="tti-title">TECHNICAL TRAINING INSTITUTE</div>
+                  <div class="tti-subtitle">Student Registration and Attendance</div>
+                  <ul>
+                    <li>Register once with your Name and ID.</li>
+                    <li>Mark attendance during the allowed session times.</li>
+                    <li>Location is captured automatically if permitted.</li>
+                  </ul>
+                </div>
+                """)
 
         with gr.Tabs():
             with gr.TabItem("Register"):
@@ -432,22 +488,12 @@ def build_ui() -> gr.Blocks:
                 reg_lon = gr.Number(label="lon", visible=False)
                 reg_acc = gr.Number(label="accuracy", visible=False)
 
-                reg_preview = gr.Dataframe(headers=["name", "student_id", "registered_at", "latitude", "longitude", "accuracy_m"], interactive=False, wrap=True, label="Current Registrations")
-                reg_file = gr.File(value=REG_PATH if os.path.exists(REG_PATH) else None, label="Registrations Excel", interactive=False)
-
-                # Initialize preview on page load
-                demo.load(fn=refresh_registrations, inputs=[], outputs=[reg_preview])
-
-                # On registration, show status then refresh preview and file
+                # On registration, show status
                 reg_btn.click(
                     fn=register_student,
                     inputs=[reg_name, reg_id, reg_lat, reg_lon, reg_acc],
                     outputs=[reg_status],
                     js=JS_GEO_FOR_REGISTER,
-                ).then(
-                    fn=refresh_registrations,
-                    inputs=[],
-                    outputs=[reg_preview]
                 )
 
             with gr.TabItem("Attendance"):
@@ -462,12 +508,6 @@ def build_ui() -> gr.Blocks:
                 lon_in = gr.Number(label="lon", visible=False)
                 acc_in = gr.Number(label="accuracy", visible=False)
 
-                att_preview = gr.Dataframe(headers=["name", "student_id", "timestamp", "status", "note", "latitude", "longitude", "accuracy_m"], interactive=False, wrap=True, label="Attendance Records")
-                att_file = gr.File(value=ATTEND_PATH if os.path.exists(ATTEND_PATH) else None, label="Attendance Excel", interactive=False)
-
-                # Initialize preview on page load
-                demo.load(fn=refresh_attendance, inputs=[], outputs=[att_preview])
-
                 # Click will run client JS to obtain geolocation and pass as extra inputs
                 def _status_val(s: str) -> str:
                     # Be robust to non-string inputs (e.g., None/float from UI)
@@ -481,10 +521,6 @@ def build_ui() -> gr.Blocks:
                     inputs=[att_key, att_status_sel, att_note, lat_in, lon_in, acc_in],
                     outputs=[att_status],
                     js=JS_GEO_FOR_ATTEND,
-                ).then(
-                    fn=refresh_attendance,
-                    inputs=[],
-                    outputs=[att_preview]
                 )
 
         with gr.Row():
@@ -501,7 +537,8 @@ app = build_ui()
 if __name__ == "__main__":
     demo = app
     # Set server_name to 0.0.0.0 for LAN access and enable share unless overridden.
-    port_env = os.getenv("GRADIO_SERVER_PORT")
+    # Prefer Render's PORT if available, else fall back to GRADIO_SERVER_PORT
+    port_env = os.getenv("PORT") or os.getenv("GRADIO_SERVER_PORT")
     server_port = int(port_env) if port_env else None
     share_env = os.getenv("GRADIO_SHARE")
     share_val = True if share_env is None else (share_env.lower() == "true")
