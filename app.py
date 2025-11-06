@@ -117,7 +117,7 @@ def ensure_attendance_schema(df: pd.DataFrame) -> pd.DataFrame:
 # Allowed attendance windows in local time (24h). Two sessions: morning and afternoon
 ATTENDANCE_WINDOWS: List[Tuple[dt_time, dt_time]] = [
     (dt_time(8, 0), dt_time(8, 10)),   # Morning session: 8:00-8:10
-    (dt_time(13, 0), dt_time(14, 10)), # Afternoon session: 13:00-13:10
+    (dt_time(13, 0), dt_time(15, 10)), # Afternoon session: 13:00-13:10
 ]
 
 
